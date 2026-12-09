@@ -702,7 +702,7 @@ function convertBillToEscPos(bill) {
       buffer += textLine("Scan for bill details");
       // Slightly bigger QR on 80mm paper (wider roll) than on 58mm. Kept modest so
       // the whole symbol prints reliably (a very large QR can come out half-printed).
-      const detailQrModule = (printConfig.activeType === "80mm") ? 4 : 3;
+      const detailQrModule = (printConfig.activeType !== "58mm") ? 4 : 3;
       buffer += printQRCode(bill.bill_detail_url, detailQrModule);
       buffer += LF;
   }
@@ -819,8 +819,15 @@ const DEFAULT_PRINT_CONFIG = {
   profiles: {
     "58mm": { rasterWidth: 384, scale: 1.6 },
     "80mm": { rasterWidth: 576, scale: 1.6 },
+    // 4-inch / label printers (100 × 100 mm label rolls): 100 mm at 8 dots/mm.
+    "100mm": { rasterWidth: 800, scale: 1.6 },
   },
 };
+
+// The paper types a profile can be (activeType). "100mm" prints raster at 800
+// dots; its ESC/POS text path behaves like 80 mm (48 columns).
+const PAPER_TYPES = ["58mm", "80mm", "100mm"];
+const isPaperType = (t) => PAPER_TYPES.includes(t);
 let printConfig = JSON.parse(JSON.stringify(DEFAULT_PRINT_CONFIG));
 
 const isValidCutCommand = (c) => c === "escpos" || c === "star";
@@ -877,7 +884,7 @@ function loadPrintConfig() {
     const raw = fs.readFileSync(printConfigPath(), "utf8").replace(/^﻿/, "");
     const parsed = JSON.parse(raw);
     if (parsed.profiles) {
-      for (const k of ["58mm", "80mm"]) {
+      for (const k of PAPER_TYPES) {
         if (parsed.profiles[k]) {
           cfg.profiles[k] = {
             rasterWidth: clampWidth(parsed.profiles[k].rasterWidth ?? cfg.profiles[k].rasterWidth),
@@ -885,7 +892,7 @@ function loadPrintConfig() {
           };
         }
       }
-      if (parsed.activeType === "58mm" || parsed.activeType === "80mm") cfg.activeType = parsed.activeType;
+      if (isPaperType(parsed.activeType)) cfg.activeType = parsed.activeType;
       if (typeof parsed.fullArabic === "boolean") cfg.fullArabic = parsed.fullArabic;
       if (typeof parsed.muteOrderSound === "boolean") cfg.muteOrderSound = parsed.muteOrderSound;
       // Three shapes exist in the wild and all must keep working:
@@ -947,6 +954,7 @@ function loadPrintConfig() {
       // legacy formats: { paperWidthMM: 58 } or { rasterWidth: N }
       if (parsed.paperWidthMM === 58) cfg.activeType = "58mm";
       else if (parsed.paperWidthMM === 80) cfg.activeType = "80mm";
+      else if (parsed.paperWidthMM === 100) cfg.activeType = "100mm";
       if (Number(parsed.rasterWidth) > 0) cfg.profiles[cfg.activeType].rasterWidth = clampWidth(parsed.rasterWidth);
     }
     // The layout can be several KB (an embedded logo); log its size, not its body.
@@ -976,7 +984,7 @@ function applyPaperProfile() {
 
 function savePrintConfig(incoming) {
   const clean = { activeType: "80mm", profiles: {} };
-  clean.activeType = (incoming && (incoming.activeType === "58mm" || incoming.activeType === "80mm"))
+  clean.activeType = (incoming && isPaperType(incoming.activeType))
     ? incoming.activeType : printConfig.activeType;
   clean.fullArabic = (incoming && typeof incoming.fullArabic === "boolean")
     ? incoming.fullArabic : printConfig.fullArabic;
@@ -1033,7 +1041,7 @@ function savePrintConfig(incoming) {
   };
   clean.billPrinters = cleanPrinters(incoming && incoming.billPrinters, printConfig.billPrinters);
   clean.kotPrinters = cleanPrinters(incoming && incoming.kotPrinters, printConfig.kotPrinters);
-  for (const k of ["58mm", "80mm"]) {
+  for (const k of PAPER_TYPES) {
     const src = (incoming && incoming.profiles && incoming.profiles[k]) || printConfig.profiles[k] || DEFAULT_PRINT_CONFIG.profiles[k];
     clean.profiles[k] = { rasterWidth: clampWidth(src.rasterWidth), scale: clampScale(src.scale) };
   }
@@ -1443,7 +1451,7 @@ function dashboardSetup() {
   return {
     mode: printConfig.printMode === "escpos" ? "escpos" : "raster",
     type: printConfig.printerType === "star" ? "star" : "escpos",
-    paper: printConfig.activeType === "58mm" ? "58mm" : "80mm",
+    paper: isPaperType(printConfig.activeType) ? printConfig.activeType : "80mm",
     // 100 % is this app's default 1.6 enlargement.
     // On the dashboard's 10 % steps.
     scale: Math.min(150, Math.max(50, Math.round((clampScale(p.scale) / 1.6) * 10) * 10)),
@@ -1508,9 +1516,13 @@ function applyDashboardAssignment(a) {
   if (st && typeof st === "object") {
     next.printMode = st.mode === "escpos" ? "escpos" : "raster";
     next.printerType = st.type === "star" ? "star" : "escpos";
-    next.activeType = st.paper === "58mm" ? "58mm" : "80mm";
+    next.activeType = isPaperType(st.paper) ? st.paper : "80mm";
     const pct = Math.min(150, Math.max(50, Math.round(Number(st.scale)) || 100));
-    next.profiles[next.activeType] = { ...next.profiles[next.activeType], scale: clampScale(1.6 * pct / 100) };
+    next.profiles[next.activeType] = {
+      ...DEFAULT_PRINT_CONFIG.profiles[next.activeType],
+      ...next.profiles[next.activeType],
+      scale: clampScale(1.6 * pct / 100),
+    };
   }
   const keys = ["billPrinters", "kotPrinters", "printMode", "printerType", "activeType", "profiles"];
   if (keys.every((k) => JSON.stringify(next[k]) === JSON.stringify(printConfig[k]))) return;
@@ -2149,10 +2161,13 @@ function createWindow() {
         const u = new URL(url);
         u.searchParams.set("print", "false");
         u.searchParams.set("w", `${RASTER_SRC_WIDTH}px`);
+        // The paper this PC prints on: the page sizes the Product Shipping
+        // label (100 × 100 mm) from it; other layouts ignore it.
+        u.searchParams.set("paper", printConfig.activeType);
         printUrl = u.toString();
       } catch {
         const sep = url.includes("?") ? "&" : "?";
-        printUrl = `${url}${sep}print=false&w=${RASTER_SRC_WIDTH}px`;
+        printUrl = `${url}${sep}print=false&w=${RASTER_SRC_WIDTH}px&paper=${printConfig.activeType}`;
       }
       backgroundWindow.loadURL(printUrl);
       backgroundWindow.webContents.once("did-finish-load", () =>

@@ -79,6 +79,7 @@
       <div class="types" id="types">
         <label class="type" data-type="58mm"><input type="radio" name="ptype" value="58mm"><div class="t">58 mm</div><div class="d">small roll</div></label>
         <label class="type" data-type="80mm"><input type="radio" name="ptype" value="80mm"><div class="t">80 mm</div><div class="d">standard roll</div></label>
+        <label class="type" data-type="100mm"><input type="radio" name="ptype" value="100mm"><div class="t">100 mm</div><div class="d">4-inch · labels</div></label>
       </div>
     </div>
 
@@ -280,7 +281,7 @@
       $("layoutCard").hidden = mode !== "raster" && !(cfg && cfg.escposCustomLegacy);
     }
     function fillForm(type) {
-      const p = cfg.profiles[type] || { rasterWidth: type === "58mm" ? 384 : 576, scale: 1.6 };
+      const p = cfg.profiles[type] || { rasterWidth: type === "58mm" ? 384 : type === "100mm" ? 800 : 576, scale: 1.6 };
       widthNum.value = p.rasterWidth; widthRange.value = p.rasterWidth;
     }
     function stash(type) {
@@ -412,7 +413,7 @@
 
     (async function init() {
       cfg = await window.printSettings.get();
-      if (!cfg || !cfg.profiles) cfg = { activeType: "80mm", profiles: { "58mm": { rasterWidth: 384, scale: 1.6 }, "80mm": { rasterWidth: 576, scale: 1.6 } } };
+      if (!cfg || !cfg.profiles) cfg = { activeType: "80mm", profiles: { "58mm": { rasterWidth: 384, scale: 1.6 }, "80mm": { rasterWidth: 576, scale: 1.6 }, "100mm": { rasterWidth: 800, scale: 1.6 } } };
       currentType = cfg.activeType || "80mm";
       selectTypeUI(currentType);
       fillForm(currentType);
