@@ -1297,6 +1297,57 @@ function bitmapToRaster(bgra, w, h) {
   ]);
 }
 
+// GS FF: feed the label to the next label's print start (gap / black-mark
+// label printers). Ends every label page.
+const LABEL_FEED = Buffer.from([0x1d, 0x0c]);
+
+// Label pages (`[data-print-page]` inside #printable-content, already zoomed to
+// the printhead): each page captured on its own and printed as its own
+// picture followed by GS FF, then the job's normal cut once after the last.
+// No trailing feed lines between pages; copies repeat the whole job.
+async function captureLabelPages(win, zoom) {
+  // Room below the last page so every page can scroll to the top of the window.
+  const sizes = await win.webContents.executeJavaScript(`(() => {
+    document.body.style.paddingBottom = '4000px';
+    return Array.from(document.querySelectorAll('#printable-content [data-print-page]')).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { width: Math.ceil(r.width), height: Math.ceil(r.height) };
+    });
+  })()`);
+  const zoomedOf = (w) => Math.abs(w - RASTER_WIDTH) < Math.abs(w - RASTER_SRC_WIDTH);
+  const vis = (n, w) => (zoomedOf(w) ? n : Math.ceil(n * zoom));
+  const maxW = Math.max(...sizes.map((r) => vis(r.width, r.width)));
+  const maxH = Math.max(...sizes.map((r) => vis(r.height, r.width)));
+  win.setContentSize(maxW + 60, Math.min(maxH + 60, 6000));
+  await waitForPaint(win);
+
+  const chunks = [Buffer.from([0x1b, 0x40])]; // ESC @ init
+  for (let i = 0; i < sizes.length; i++) {
+    const r = await win.webContents.executeJavaScript(`(() => {
+      const el = document.querySelectorAll('#printable-content [data-print-page]')[${i}];
+      if (!el) return null;
+      el.scrollIntoView({ block: 'start' });
+      const b = el.getBoundingClientRect();
+      return { x: b.left, y: b.top, width: Math.ceil(b.width), height: Math.ceil(b.height) };
+    })()`);
+    if (!r) continue;
+    await waitForPaint(win);
+    const zoomed = zoomedOf(r.width);
+    const rect = {
+      x: Math.max(0, Math.floor(zoomed ? r.x : r.x * zoom)),
+      y: Math.max(0, Math.floor(zoomed ? r.y : r.y * zoom)),
+      width: zoomed ? r.width : Math.round(r.width * zoom),
+      height: zoomed ? r.height : Math.ceil(r.height * zoom),
+    };
+    let img = await win.webContents.capturePage(rect);
+    if (img.getSize().width !== RASTER_WIDTH) img = img.resize({ width: RASTER_WIDTH, quality: "best" });
+    const size = img.getSize();
+    chunks.push(rasterBands(img.toBitmap(), size.width, size.height), LABEL_FEED);
+  }
+  chunks.push(Buffer.from(cutBytes(), "latin1"));
+  return Buffer.concat(chunks);
+}
+
 // Render the receipt page (already loaded in the hidden window) to a raster buffer.
 // injectArabic: swap the static English labels to Arabic before capture. Only needed
 // for OLD web builds that render the labels in English — current builds already render
@@ -1323,8 +1374,26 @@ async function captureReceiptRaster(win, injectArabic = false, deliveryBoy = nul
   })`);
   if (!ready) log.warn("Receipt element did not render before capture");
   mark("content");
-  // The page never renders the rider block itself — add it before capturing.
-  if (deliveryBoy && (deliveryBoy.name || deliveryBoy.phone)) {
+  // Label pages: a layout that prints one label per page (the web Product
+  // Shipping layout) marks each label `data-print-page`. The page splits its
+  // items over a few renders, so wait until the count has held for 300 ms.
+  const pageCount = await win.webContents.executeJavaScript(`new Promise((resolve) => {
+    const count = () => document.querySelectorAll('#printable-content [data-print-page]').length;
+    const started = Date.now();
+    let last = count(), since = Date.now();
+    const tick = () => {
+      const n = count();
+      if (n !== last) { last = n; since = Date.now(); }
+      if (Date.now() - since >= 300 || Date.now() - started > 4000) return resolve(last);
+      setTimeout(tick, 50);
+    };
+    tick();
+  })`);
+  const pageMode = pageCount > 0;
+  if (pageMode) log.info(`Label pages: ${pageCount}`);
+  // The page never renders the rider block itself — add it before capturing
+  // (never on label pages: a label is exactly what the page drew).
+  if (!pageMode && deliveryBoy && (deliveryBoy.name || deliveryBoy.phone)) {
     try {
       const where = await win.webContents.executeJavaScript(deliveryBoyScript(deliveryBoy));
       log.info(`Delivery Boy block: ${where}`);
@@ -1375,6 +1444,13 @@ async function captureReceiptRaster(win, injectArabic = false, deliveryBoy = nul
   // frame, which is the real signal — this used to be a flat 450ms sleep that was
   // mostly dead time on every single print.
   await waitForPaint(win);
+
+  if (pageMode) {
+    const out = await captureLabelPages(win, zoom);
+    mark("pages");
+    log.info(`[timing] raster ${marks.join(" ")} total=${Date.now() - t0}ms`);
+    return out;
+  }
 
   const rect = await win.webContents.executeJavaScript(`(() => {
     const el = document.getElementById('printable-content') || document.body;

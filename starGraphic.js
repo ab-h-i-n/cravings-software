@@ -72,6 +72,11 @@ function escPosToPages(buf, widthDots) {
       pages.push(rows);
       rows = [];
       i += m === 0x41 || m === 0x42 || m === 65 || m === 66 ? 4 : 3;
+    } else if (b === 0x1d && buf[i + 1] === 0x0c) {
+      // GS FF: a label page ends (feed to the next label) — a page of its own.
+      pages.push(rows);
+      rows = [];
+      i += 2;
     } else if (b === 0x0a) {
       blank(LINE_DOTS);
       i += 1;
