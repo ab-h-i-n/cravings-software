@@ -14,6 +14,7 @@ const { buildUaeInvoiceHtml } = require("./billInvoiceUae");
 const { deliveryBoyScript } = require("./deliveryBoyBlock");
 const BillTemplate = require("./billTemplate");
 const StarGraphic = require("./starGraphic");
+const TsplGraphic = require("./tsplGraphic");
 
 // 1. Import electron-log
 const log = require("electron-log");
@@ -776,7 +777,18 @@ const DEFAULT_PRINT_CONFIG = {
   //   "escpos" (default) — almost every receipt printer.
   //   "star"             — Star TSP100 / TSP143 (Star Graphic): no fonts, so
   //                        it always prints raster, sent as Star raster.
+  //   "tspl"             — TSC label / barcode printers (TE244 …): no ESC/POS,
+  //                        always raster, sent as TSPL BITMAP labels. A printer
+  //                        whose Windows name says "TSC" gets TSPL whatever
+  //                        this says (isTsplPrinter).
   printerType: "escpos",
+  // TSC labels (TSPL): label height in mm (null = as tall as the paper is
+  // wide — 100 × 100 mm on "100mm"), printer dots per mm (8 = 203 dpi,
+  // 12 = 300 dpi) and the gap between labels in mm (null = the gap the
+  // printer is already set to).
+  labelHeightMM: null,
+  labelDotsPerMM: 8,
+  labelGapMM: null,
   // 2 once the one-time print-mode migration (loadPrintConfig) has run.
   printModeVersion: 0,
   // Set once by the 1.6.10 migration on a PC that printed its custom layout
@@ -848,10 +860,60 @@ function customLayoutOn(order) {
 
 // A finished raster job for the configured printer type: as built for an
 // ESC/POS printer, or the same pictures in Star Graphic commands.
+// A TSPL job is converted per printer when it is sent (tsplJobFile), so an
+// ESC/POS job stays ESC/POS here.
 function forPrinterType(buf) {
   if (!buf || printConfig.printerType !== "star") return buf;
   log.info("Star printer: sending the receipt as Star Graphic raster");
   return StarGraphic.fromEscPos(buf, RASTER_WIDTH);
+}
+
+// ---- TSC label printers (TSPL) ----
+// A TSC TE244 / TTP-244 / … speaks TSPL, not ESC/POS: an ESC/POS job "prints"
+// in Windows and nothing comes out (Herbmate, 2026-12-09). Such a printer is
+// spotted by its Windows name — the TSC driver names it "TSC <model>" — or by
+// printerType "tspl", and gets the job's pictures as TSPL labels.
+const isValidPrinterType = (t) => t === "escpos" || t === "star" || t === "tspl";
+const TSC_NAME_RE = /(^|[^a-z])tsc([^a-z]|$)/i;
+// The Windows default printer's name, for a job sent to "the default".
+let defaultPrinterName = null;
+function isTsplPrinter(name) {
+  if (printConfig.printerType === "tspl") return true;
+  const n = name || defaultPrinterName;
+  return !!n && TSC_NAME_RE.test(n);
+}
+// True when any printer this document goes to can only print pictures — the
+// ESC/POS text mode would come out blank there.
+function needsPictures(isBill) {
+  if (printConfig.printerType === "star") return true;
+  return printersFor(isBill).some((t) => isTsplPrinter(t.name));
+}
+// The ESC/POS text mode is used for this document.
+function textModeFor(isBill) {
+  return printConfig.printMode === "escpos" && !needsPictures(isBill);
+}
+// The same job as TSPL labels in a file beside it, or null when it has no
+// pictures (a text-only job) or is already Star Graphic.
+function tsplJobFile(filePath) {
+  if (printConfig.printerType === "star") return null;
+  try {
+    const paperMM = parseInt(printConfig.activeType, 10) || Math.round(RASTER_WIDTH / 8);
+    const dots = Number(printConfig.labelDotsPerMM) > 0 ? Number(printConfig.labelDotsPerMM) : 8;
+    const out = TsplGraphic.fromEscPos(fs.readFileSync(filePath), {
+      widthDots: RASTER_WIDTH,
+      widthMM: paperMM,
+      heightMM: Number(printConfig.labelHeightMM) > 0 ? Number(printConfig.labelHeightMM) : paperMM,
+      dotsPerMM: dots,
+      gapMM: printConfig.labelGapMM,
+    });
+    if (!out) return null;
+    const tsplPath = filePath.replace(/\.bin$/i, "") + ".tspl.bin";
+    fs.writeFileSync(tsplPath, out);
+    return tsplPath;
+  } catch (e) {
+    log.error("TSPL conversion failed:", e);
+    return null;
+  }
 }
 
 // Bill layouts that render their own HTML from the order JSON (vs "default", which prints
@@ -919,7 +981,10 @@ function loadPrintConfig() {
       if (bp) cfg.billPrinters = bp;
       if (kp) cfg.kotPrinters = kp;
       if (parsed.printMode === "raster" || parsed.printMode === "escpos") cfg.printMode = parsed.printMode;
-      if (parsed.printerType === "star" || parsed.printerType === "escpos") cfg.printerType = parsed.printerType;
+      if (isValidPrinterType(parsed.printerType)) cfg.printerType = parsed.printerType;
+      if (parsed.labelHeightMM === null || Number(parsed.labelHeightMM) > 0) cfg.labelHeightMM = parsed.labelHeightMM === null ? null : Number(parsed.labelHeightMM);
+      if (Number(parsed.labelDotsPerMM) > 0) cfg.labelDotsPerMM = Number(parsed.labelDotsPerMM);
+      if (parsed.labelGapMM === null || Number(parsed.labelGapMM) >= 0) cfg.labelGapMM = parsed.labelGapMM === null ? null : Number(parsed.labelGapMM);
       if (Number(parsed.printModeVersion) === 2) cfg.printModeVersion = 2;
       if (isValidCutCommand(parsed.cutCommand)) cfg.cutCommand = parsed.cutCommand;
       if (isValidBillLayout(parsed.billLayout)) cfg.billLayout = parsed.billLayout;
@@ -996,8 +1061,11 @@ function savePrintConfig(incoming) {
     ? incoming.printMode : printConfig.printMode;
   clean.cutCommand = (incoming && isValidCutCommand(incoming.cutCommand))
     ? incoming.cutCommand : printConfig.cutCommand;
-  clean.printerType = (incoming && (incoming.printerType === "star" || incoming.printerType === "escpos"))
-    ? incoming.printerType : (printConfig.printerType === "star" ? "star" : "escpos");
+  clean.printerType = (incoming && isValidPrinterType(incoming.printerType))
+    ? incoming.printerType : (isValidPrinterType(printConfig.printerType) ? printConfig.printerType : "escpos");
+  for (const k of ["labelHeightMM", "labelDotsPerMM", "labelGapMM"]) {
+    clean[k] = incoming && k in incoming ? incoming[k] : printConfig[k];
+  }
   clean.printModeVersion = 2;
   clean.escposCustomLegacy = (incoming && typeof incoming.escposCustomLegacy === "boolean")
     ? incoming.escposCustomLegacy : !!printConfig.escposCustomLegacy;
@@ -1078,7 +1146,7 @@ async function printTestSlip(which = "bill", opts = {}) {
   // ESC/POS mode: test the mode that will actually be used — raw text in the
   // printer's own font, through the custom bill layout when one is active.
   // A Star TSP100 has no fonts: its test is always the raster one.
-  if ((printConfig.printMode === "escpos" || opts.escpos) && printConfig.printerType !== "star") {
+  if ((printConfig.printMode === "escpos" || opts.escpos) && !needsPictures(isBill)) {
     log.info(`Test print: ESC/POS text mode${opts.template ? " (draft layout)" : ""}`);
     const filename = "temp_printer_test.bin";
     const filePath = app.isPackaged ? path.join(process.resourcesPath, filename) : path.join(__dirname, filename);
@@ -1184,6 +1252,17 @@ function sendToPrinters(exePath, filePath, targets, label) {
 }
 
 function sendToPrintersNow(exePath, filePath, targets, label) {
+  // A TSC label printer gets the job as TSPL (made once, only when needed).
+  let tsplPath;
+  const fileFor = (name) => {
+    if (!isTsplPrinter(name)) return filePath;
+    if (tsplPath === undefined) {
+      tsplPath = tsplJobFile(filePath);
+      if (tsplPath) log.info(`TSC label printer: sending ${label} as TSPL labels`);
+      else log.warn(`TSC label printer: ${label} has no pictures to print (ESC/POS text mode?) - switch to Raster`);
+    }
+    return tsplPath || filePath;
+  };
   // Flatten {name, copies} into one entry per physical ticket, then run the whole
   // lot strictly sequentially — parallel jobs into a single spooler interleave.
   const jobs = [];
@@ -1199,7 +1278,8 @@ function sendToPrintersNow(exePath, filePath, targets, label) {
           new Promise((resolve) => {
             const where = job.name || "default";
             const which = job.of > 1 ? ` copy ${job.copy}/${job.of}` : "";
-            const args = job.name ? [filePath, job.name] : [filePath];
+            const file = fileFor(job.name);
+            const args = job.name ? [file, job.name] : [file];
             execFile(exePath, args, (err, stdout) => {
               if (err) {
                 // One bad printer must never cost the other tickets.
@@ -1526,7 +1606,7 @@ function dashboardSetup() {
   const p = printConfig.profiles[printConfig.activeType] || DEFAULT_PRINT_CONFIG.profiles["80mm"];
   return {
     mode: printConfig.printMode === "escpos" ? "escpos" : "raster",
-    type: printConfig.printerType === "star" ? "star" : "escpos",
+    type: isValidPrinterType(printConfig.printerType) ? printConfig.printerType : "escpos",
     paper: isPaperType(printConfig.activeType) ? printConfig.activeType : "80mm",
     // 100 % is this app's default 1.6 enlargement.
     // On the dashboard's 10 % steps.
@@ -1591,7 +1671,9 @@ function applyDashboardAssignment(a) {
   const st = setupId && a.printers && a.printers[setupId];
   if (st && typeof st === "object") {
     next.printMode = st.mode === "escpos" ? "escpos" : "raster";
-    next.printerType = st.type === "star" ? "star" : "escpos";
+    // "tspl" kept: a dashboard that doesn't know it never sends it, and a TSC
+    // printer is spotted by its name anyway (isTsplPrinter).
+    next.printerType = isValidPrinterType(st.type) ? st.type : "escpos";
     next.activeType = isPaperType(st.paper) ? st.paper : "80mm";
     const pct = Math.min(150, Math.max(50, Math.round(Number(st.scale)) || 100));
     next.profiles[next.activeType] = {
@@ -1714,7 +1796,9 @@ function sampleBill(kind) {
 // layout), except on a PC that already printed its custom layout in ESC/POS
 // before 1.6.10 (escposCustomLegacy): it keeps printing exactly that.
 function escposBlocksTemplate() {
-  return printConfig.printMode === "escpos" && printConfig.printerType !== "star" && !printConfig.escposCustomLegacy;
+  return printConfig.printMode === "escpos" && printConfig.printerType !== "star"
+    && ![true, false].some((isBill) => printersFor(isBill).some((t) => isTsplPrinter(t.name)))
+    && !printConfig.escposCustomLegacy;
 }
 
 function activeBillTemplate(bill) {
@@ -2295,8 +2379,9 @@ function createWindow() {
               const fullArabic = webRendered ? orderData.full_arabic : printConfig.fullArabic;
               const layout = isValidBillLayout(orderData.bill_layout) ? orderData.bill_layout : printConfig.billLayout;
 
-              // A Star TSP100 / TSP143 has no fonts: it always prints raster.
-              if (printConfig.printMode === "escpos" && printConfig.printerType !== "star") {
+              // A Star TSP100 / TSP143 or a TSC label printer has no ESC/POS
+              // font: it always prints raster.
+              if (textModeFor(isBill)) {
                   // Raw ESC/POS text: the printer's built-in font, DEFAULT layout only.
                   // Custom layouts, Arabic and logos are image-only, so warn loudly
                   // rather than silently dropping them from the receipt.
@@ -2825,6 +2910,8 @@ async function listPrinters() {
     const wc = (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) || null;
     const list = wc ? await wc.getPrintersAsync() : [];
     list.forEach((p) => add(p.name, p.displayName, p.isDefault, "chromium"));
+    const def = list.find((p) => p.isDefault);
+    if (def) defaultPrinterName = def.name;
   } catch (e) {
     error = e.message;
     log.warn("Could not list printers via Chromium:", e.message);
@@ -2898,7 +2985,7 @@ ipcMain.handle("bill-template:test", async (_e, args) => {
     const useLast = !!(args && args.which === "last" && last);
     const kind = args && BillTemplate.SAMPLE_BILLS[args.which] ? args.which : "delivery";
     const order = useLast ? last : (isKot ? sampleKot(kind) : sampleBill(kind));
-    const out = await printTestSlip(isKot ? "kot" : "bill", { template: tpl, order, escpos: printConfig.printMode === "escpos" && printConfig.printerType !== "star" });
+    const out = await printTestSlip(isKot ? "kot" : "bill", { template: tpl, order, escpos: textModeFor(!isKot) });
     return { ok: true, message: String(out || "").trim(), usedLastBill: useLast };
   } catch (err) {
     return { ok: false, error: err.message };

@@ -1,6 +1,6 @@
 {
   "name": "cravings-desktop",
-  "version": "1.6.17",
+  "version": "1.6.18",
   "description": "Desktop application for Cravings.live",
   "homepage": "https://www.cravings.live",
   "main": "main.js",
@@ -32,6 +32,7 @@
       "deliveryBoyBlock.js",
       "billTemplate.js",
       "starGraphic.js",
+      "tsplGraphic.js",
       "designer.html",
       "designer-preload.js",
       "update.html",
