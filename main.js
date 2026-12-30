@@ -15,6 +15,7 @@ const { deliveryBoyScript } = require("./deliveryBoyBlock");
 const BillTemplate = require("./billTemplate");
 const StarGraphic = require("./starGraphic");
 const TsplGraphic = require("./tsplGraphic");
+const WifiPrinters = require("./wifiPrinters");
 
 // 1. Import electron-log
 const log = require("electron-log");
@@ -879,7 +880,8 @@ const TSC_NAME_RE = /(^|[^a-z])tsc([^a-z]|$)/i;
 let defaultPrinterName = null;
 function isTsplPrinter(name) {
   if (printConfig.printerType === "tspl") return true;
-  const n = name || defaultPrinterName;
+  const wifi = wifiPrinter(name);
+  const n = wifi ? wifi.name : (name || defaultPrinterName);
   return !!n && TSC_NAME_RE.test(n);
 }
 // True when any printer this document goes to can only print pictures — the
@@ -892,6 +894,19 @@ function needsPictures(isBill) {
 function textModeFor(isBill) {
   return printConfig.printMode === "escpos" && !needsPictures(isBill);
 }
+// ---- Wi-Fi printers added on this PC (wifiPrinters.js) ----
+// A target whose name is an added printer's id (its IP address) is printed
+// over the network; every other name is a Windows printer, as always.
+let wifiStore = null;
+function wifiPrinters() {
+  if (!wifiStore) {
+    wifiStore = new WifiPrinters.Store(path.join(app.getPath("userData"), "wifi-printers.json"));
+    if (wifiStore.error) log.warn("Could not read wifi-printers.json:", wifiStore.error);
+  }
+  return wifiStore;
+}
+const wifiPrinter = (name) => (name ? wifiPrinters().get(name) : null);
+
 // The same job as TSPL labels in a file beside it, or null when it has no
 // pictures (a text-only job) or is already Star Graphic.
 function tsplJobFile(filePath) {
@@ -1156,7 +1171,7 @@ async function printTestSlip(which = "bill", opts = {}) {
       : (isBill ? await buildEscPosBill(order) : await buildEscPosKot(order));
     fs.writeFileSync(filePath, bytes);
     const exePath = app.isPackaged ? path.join(process.resourcesPath, "print-raw.exe") : path.join(__dirname, "print-raw.exe");
-    await sendToPrinters(exePath, filePath, testTargets, `test-${which}`);
+    await sendToPrinters(exePath, filePath, testTargets, `test-${which}`).then(throwIfFailed);
     return describeTargets(testTargets);
   }
 
@@ -1181,7 +1196,7 @@ async function printTestSlip(which = "bill", opts = {}) {
       const filePath = app.isPackaged ? path.join(process.resourcesPath, filename) : path.join(__dirname, filename);
       fs.writeFileSync(filePath, bytes);
       const exePath = app.isPackaged ? path.join(process.resourcesPath, "print-raw.exe") : path.join(__dirname, "print-raw.exe");
-      await sendToPrinters(exePath, filePath, testTargets, `test-${which}`);
+      await sendToPrinters(exePath, filePath, testTargets, `test-${which}`).then(throwIfFailed);
       return describeTargets(testTargets);
     }
     let injectArabic = false;
@@ -1205,7 +1220,7 @@ async function printTestSlip(which = "bill", opts = {}) {
     const filePath = app.isPackaged ? path.join(process.resourcesPath, filename) : path.join(__dirname, filename);
     fs.writeFileSync(filePath, escPosBuffer);
     const exePath = app.isPackaged ? path.join(process.resourcesPath, "print-raw.exe") : path.join(__dirname, "print-raw.exe");
-    await sendToPrinters(exePath, filePath, testTargets, `test-${which}`);
+    await sendToPrinters(exePath, filePath, testTargets, `test-${which}`).then(throwIfFailed);
     return describeTargets(testTargets);
   } finally {
     if (win && !win.isDestroyed()) win.close();
@@ -1232,7 +1247,7 @@ const COPY_GAP_MS = 400;
 // "Kitchen-POS x2, Counter-POS" — copies only shown when there is more than one.
 function describeTargets(targets) {
   return targets
-    .map((t) => `${t.name || "system default"}${(t.copies || 1) > 1 ? ` x${t.copies}` : ""}`)
+    .map((t) => `${(wifiPrinter(t.name) || t).name || "system default"}${(t.copies || 1) > 1 ? ` x${t.copies}` : ""}`)
     .join(", ");
 }
 
@@ -1244,12 +1259,57 @@ function describeTargets(targets) {
 // contiguous and documents in order.
 let printJobQueue = Promise.resolve();
 
+// Resolves with the Wi-Fi printers that did not take the job: [{ name, error }].
 function sendToPrinters(exePath, filePath, targets, label) {
-  const run = () => sendToPrintersNow(exePath, filePath, targets, label);
-  // Both handlers: one failed job must never break the chain for the next.
-  printJobQueue = printJobQueue.then(run, run);
-  return printJobQueue;
+  const overWifi = targets.filter((t) => wifiPrinter(t.name));
+  const windows = targets.filter((t) => !wifiPrinter(t.name));
+  const sent = overWifi.map((t) => sendOverWifi(wifiPrinter(t.name), t.copies || 1, filePath, label));
+  if (windows.length) {
+    const run = () => sendToPrintersNow(exePath, filePath, windows, label);
+    // Both handlers: one failed job must never break the chain for the next.
+    printJobQueue = printJobQueue.then(run, run);
+    sent.push(printJobQueue);
+  }
+  return Promise.all(sent).then((results) => results.filter(Boolean));
 }
+
+// Wi-Fi printers each have their own queue, so one that is switched off never
+// holds up the Windows printers or another Wi-Fi printer. The job is read now:
+// its file may be rewritten by the next one while this waits its turn.
+const wifiQueues = new Map();
+function sendOverWifi(printer, copies, filePath, label) {
+  let bytes;
+  try {
+    const tspl = isTsplPrinter(printer.id) ? tsplJobFile(filePath) : null;
+    bytes = fs.readFileSync(tspl || filePath);
+  } catch (e) {
+    log.error(`Wi-Fi printing error (${label} -> ${printer.name}):`, e);
+    return Promise.resolve({ name: printer.name, error: e.message });
+  }
+  const run = async () => {
+    for (let copy = 1; copy <= copies; copy++) {
+      const which = copies > 1 ? ` copy ${copy}/${copies}` : "";
+      const t0 = Date.now();
+      try {
+        await WifiPrinters.send(bytes, printer.address, printer.port);
+        log.info(`Wi-Fi printing (${label} -> ${printer.name} ${printer.address}${which}): ${bytes.length} bytes in ${Date.now() - t0}ms`);
+      } catch (e) {
+        log.error(`Wi-Fi printing error (${label} -> ${printer.name} ${printer.address}${which}):`, e.message);
+        return { name: printer.name, error: e.message };
+      }
+      if (copy < copies) await rasterDelay(COPY_GAP_MS);
+    }
+    return null;
+  };
+  const job = (wifiQueues.get(printer.id) || Promise.resolve()).then(run);
+  wifiQueues.set(printer.id, job);
+  return job;
+}
+
+function throwIfFailed(failed) {
+  if (failed.length) throw new Error(describeFailed(failed));
+}
+const describeFailed = (failed) => failed.map((f) => `${f.name}: ${f.error}`).join(" · ");
 
 function sendToPrintersNow(exePath, filePath, targets, label) {
   // A TSC label printer gets the job as TSPL (made once, only when needed).
@@ -1625,26 +1685,35 @@ async function reportDevice(force = false) {
       name: require("os").hostname(),
       platform: process.platform === "darwin" ? "mac" : "windows",
       app_version: app.getVersion(),
-      printers: printers.map((pr) => ({
-        id: pr.name, name: pr.displayName || pr.name, connection: "windows", is_default: !!pr.isDefault, ...setup,
-      })),
+      printers: [
+        // The Wi-Fi printers added on this PC, with the setup chosen there
+        // (first: the dashboard keeps 20 printers a device).
+        ...wifiPrinters().list.map((p) => ({
+          id: p.id, name: p.name, connection: "wifi", mode: p.mode, type: p.type, paper: p.paper, scale: 100,
+        })),
+        ...printers.map((pr) => ({
+          id: pr.name, name: pr.displayName || pr.name, connection: "windows", is_default: !!pr.isDefault, ...setup,
+        })),
+      ],
     });
     if (!res.ok) {
       if (res.status !== 401) log.warn(`Device report failed: ${res.status || res.error}`);
       return;
     }
     lastDeviceReport = Date.now();
-    applyDashboardAssignment(res.json && res.json.assignment);
+    applyDashboardAssignment(res.json && res.json.assignment, printers.map((pr) => pr.name));
   } catch (e) {
     log.warn("Device report failed:", e.message);
   }
 }
 
-function applyDashboardAssignment(a) {
+function applyDashboardAssignment(a, windowsNames = []) {
   if (!a || typeof a !== "object") return; // the dashboard leaves this PC alone
   const next = { ...printConfig, profiles: JSON.parse(JSON.stringify(printConfig.profiles)) };
   const list = (targets) => (Array.isArray(targets) ? targets : [])
     .filter((d) => d && typeof d.printer_id === "string" && d.printer_id)
+    // A Wi-Fi printer removed from this PC since: ignored, as on Android.
+    .filter((d) => !WifiPrinters.isIPv4(d.printer_id) || wifiPrinter(d.printer_id) || windowsNames.includes(d.printer_id))
     .map((d) => ({ name: d.printer_id, copies: normalizeCopies(d.copies) }));
   let setupId = null;
   if (a.manual === false) {
@@ -1665,7 +1734,7 @@ function applyDashboardAssignment(a) {
     const kot = list(a.kot ? [a.kot] : []);
     if (bill.length) next.billPrinters = bill;
     if (kot.length) next.kotPrinters = kot;
-    setupId = (a.bill && a.bill.printer_id) || (a.kot && a.kot.printer_id) || null;
+    setupId = (bill[0] || kot[0] || {}).name || null;
   }
   // One print mode per PC: the first bill printer's setup (else the KOT's).
   const st = setupId && a.printers && a.printers[setupId];
@@ -2480,13 +2549,15 @@ function createWindow() {
                   const targets = printersFor(isBill);
                   log.info(`Printing ${label} to: ${describeTargets(targets)}`);
 
-                  sendToPrinters(exePath, filePath, targets, label).then(() => {
+                  sendToPrinters(exePath, filePath, targets, label).then((failed) => {
                       log.info(`${label} print finished`, `[timing] TOTAL job=${since()}`);
 
                       const where = describeTargets(targets);
                       mainWindow.webContents.send("print-status", {
-                        success: true,
-                        message: `${isBill ? "Bill" : "KOT"} sent to ${where} 🖨️`,
+                        success: !failed.length,
+                        message: failed.length
+                          ? `${isBill ? "Bill" : "KOT"} did not print on ${describeFailed(failed)}`
+                          : `${isBill ? "Bill" : "KOT"} sent to ${where} 🖨️`,
                       });
 
                       setTimeout(() => {
@@ -2740,6 +2811,99 @@ function openSettingsWindow() {
   settingsWindow.on("closed", () => { settingsWindow = null; });
 }
 
+// --- SEARCH WI-FI PRINTERS WINDOW ---
+let wifiWindow = null;
+let wifiScan = null; // the running search's AbortController
+
+function openWifiPrintersWindow() {
+  if (wifiWindow && !wifiWindow.isDestroyed()) {
+    wifiWindow.show();
+    wifiWindow.focus();
+    return;
+  }
+  wifiWindow = new BrowserWindow({
+    width: 460,
+    height: 600,
+    title: "Search Wi-Fi printers",
+    minimizable: false,
+    maximizable: false,
+    autoHideMenuBar: true,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    icon: path.join(__dirname, "build/icon.png"),
+    webPreferences: { preload: path.join(__dirname, "wifi-printers-preload.js"), contextIsolation: true, nodeIntegration: false },
+  });
+  wifiWindow.setMenuBarVisibility(false);
+  wifiWindow.loadFile(path.join(__dirname, "wifi-printers.html"));
+  wifiWindow.on("closed", () => {
+    wifiWindow = null;
+    if (wifiScan) wifiScan.abort();
+  });
+}
+
+ipcMain.handle("wifi-printers:list", () => wifiPrinters().list);
+ipcMain.handle("wifi-printers:scan", async (e) => {
+  if (wifiScan) wifiScan.abort();
+  const mine = (wifiScan = new AbortController());
+  try {
+    const hosts = WifiPrinters.hostsToScan();
+    if (!hosts.length) return { ok: false, error: "This computer is not connected to a Wi-Fi or local network." };
+    const t0 = Date.now();
+    const { printers } = await WifiPrinters.scan({
+      hosts,
+      signal: mine.signal,
+      onFound: (p) => {
+        if (!mine.signal.aborted && !e.sender.isDestroyed()) e.sender.send("wifi-printers:found", { ...p, type: WifiPrinters.guessType(p.name) });
+      },
+    });
+    log.info(`Wi-Fi printer search: ${printers.length} found in ${hosts.length} addresses, ${Date.now() - t0}ms${mine.signal.aborted ? " (stopped)" : ""}`);
+    return { ok: true };
+  } catch (err) {
+    log.warn("Wi-Fi printer search failed:", err.message);
+    return { ok: false, error: `The search failed: ${err.message}` };
+  } finally {
+    if (wifiScan === mine) wifiScan = null;
+  }
+});
+ipcMain.on("wifi-printers:stop", () => { if (wifiScan) wifiScan.abort(); });
+ipcMain.handle("wifi-printers:add", async (_e, raw) => {
+  try {
+    // A Windows printer whose name is this very address keeps printing the
+    // Windows way.
+    const { printers } = await listPrinters();
+    if (raw && printers.some((p) => p.name === raw.address)) throw new Error("This printer is already installed in Windows.");
+    const p = wifiPrinters().add(raw);
+    log.info(`Wi-Fi printer added: ${p.name} (${p.address}:${p.port}, ${p.paper}, ${p.type}, ${p.mode})`);
+    reportDevice(true);
+    return { ok: true, printers: wifiPrinters().list };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+ipcMain.handle("wifi-printers:remove", async (_e, id) => {
+  const p = wifiPrinter(id);
+  if (!p) return { ok: true, printers: wifiPrinters().list };
+  const { response } = await dialog.showMessageBox(wifiWindow && !wifiWindow.isDestroyed() ? wifiWindow : undefined, {
+    type: "question",
+    buttons: ["Remove", "Cancel"],
+    defaultId: 1,
+    cancelId: 1,
+    message: `Remove ${p.name}?`,
+    detail: "This computer will stop printing on it.",
+  });
+  if (response !== 0) return { ok: false, canceled: true };
+  try {
+    wifiPrinters().remove(id);
+    const without = (list) => (list || []).filter((t) => t.name !== id);
+    savePrintConfig({ billPrinters: without(printConfig.billPrinters), kotPrinters: without(printConfig.kotPrinters) });
+    log.info(`Wi-Fi printer removed: ${p.name} (${p.address})`);
+    reportDevice(true);
+    return { ok: true, printers: wifiPrinters().list };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+ipcMain.on("wifi-printers:dashboard", () => openPrinterSettings());
+
 // --- NEW-ORDER ALARM MUTE ---
 // The dashboard loops an alert tone until the order is accepted. It is played by
 // the web page, so the shell silences it by muting the window's audio — that also
@@ -2813,6 +2977,7 @@ function buildAppMenu() {
       label: "Printer",
       submenu: [
         { label: "Printer Settings…", accelerator: "CmdOrCtrl+Shift+P", click: () => openPrinterSettings() },
+        { label: "Search Wi-Fi Printers…", click: () => openWifiPrintersWindow() },
         { label: "Test Print", click: () => { printTestSlip().catch((e) => log.warn("Test print failed:", e.message)); } },
         { type: "separator" },
         { role: "reload" },
@@ -2840,6 +3005,7 @@ function refreshTrayMenu() {
   if (!tray || tray.isDestroyed()) return;
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Printer Settings", click: () => openPrinterSettings() },
+    { label: "Search Wi-Fi Printers…", click: () => openWifiPrintersWindow() },
     { label: "Test sound", click: () => testOrderSound() },
     {
       label: "Mute new-order sound",
@@ -2894,7 +3060,13 @@ function spoolerPrinterNames() {
 
 // The machine's printer list: for the settings window, and reported to the
 // dashboard's Settings → Printing → Printers.
-ipcMain.handle("print-config:printers", () => listPrinters());
+// The settings window also lists the added Wi-Fi printers: saving there keeps
+// only the printers it shows.
+ipcMain.handle("print-config:printers", async () => {
+  const res = await listPrinters();
+  const wifi = wifiPrinters().list.map((p) => ({ name: p.id, displayName: `${p.name} (Wi-Fi)`, isDefault: false, source: "wifi" }));
+  return { ...res, printers: [...res.printers, ...wifi] };
+});
 
 async function listPrinters() {
   const out = [];

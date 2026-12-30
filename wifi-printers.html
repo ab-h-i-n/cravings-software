@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <title>Search Wi-Fi printers</title>
+  <style>
+    :root { --accent:#e8623a; --bg:#f6f6f7; --line:#e3e3e6; --muted:#6b6b70; }
+    * { box-sizing:border-box; }
+    [hidden] { display:none !important; }
+    body { margin:0; font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif; background:var(--bg); color:#1c1c1e; font-size:14px; }
+    .wrap { padding:18px 20px 16px; }
+    .head { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+    h1 { font-size:17px; margin:0; }
+    .sub { color:var(--muted); font-size:12px; margin:4px 0 14px; }
+    .card { background:#fff; border:1px solid var(--line); border-radius:10px; margin-bottom:14px; overflow:hidden; }
+    .lbl { font-weight:600; font-size:13px; margin:0 0 8px; }
+    .row { display:flex; align-items:center; gap:10px; padding:10px 14px; border-bottom:1px solid #f1f1f3; }
+    .row:last-child { border-bottom:none; }
+    .row .m { flex:1; min-width:0; }
+    .row .n { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .row .d { color:var(--muted); font-size:12px; margin-top:2px; }
+    .empty { padding:22px 16px; text-align:center; color:var(--muted); font-size:13px; line-height:1.5; }
+    .spin { width:16px; height:16px; margin:0 auto 8px; border:2px solid #ddd; border-top-color:var(--accent); border-radius:50%; animation:s .8s linear infinite; }
+    @keyframes s { to { transform:rotate(360deg); } }
+    button { padding:7px 14px; border-radius:7px; border:1px solid var(--line); background:#fff; font:600 12.5px inherit; font-family:inherit; cursor:pointer; flex-shrink:0; }
+    button:hover { background:#f0f0f2; }
+    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button.primary:hover { filter:brightness(.95); }
+    button.link { border:none; background:none; padding:0; color:var(--accent); }
+    .tag { color:#1f9d55; font-size:12px; font-weight:600; }
+    form { padding:14px; background:#fdf8f5; border-bottom:1px solid #f1f1f3; }
+    label { display:block; font-size:12px; font-weight:600; margin-bottom:10px; }
+    input, select { display:block; width:100%; margin-top:4px; padding:7px 9px; border:1px solid var(--line); border-radius:6px; font:400 13px inherit; font-family:inherit; background:#fff; }
+    .hint { color:var(--muted); font-size:11.5px; font-weight:400; margin:4px 0 0; line-height:1.4; }
+    .btns { display:flex; justify-content:flex-end; gap:8px; }
+    #status { min-height:18px; font-size:12.5px; color:var(--muted); }
+    #status.ok { color:#1f9d55; } #status.err { color:#d33; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head"><h1>Search Wi-Fi printers</h1><button id="scanBtn">Search again</button></div>
+    <p class="sub">Finds printers on the same Wi-Fi or network as this computer. No driver needed.</p>
+
+    <div class="card" id="found"></div>
+
+    <div id="addedWrap" hidden>
+      <p class="lbl">Added to this computer</p>
+      <div class="card" id="added"></div>
+      <p class="sub">Choose what each printer prints in your dashboard: Settings → Printing → Printers. <button class="link" id="dashBtn">Open</button></p>
+    </div>
+    <div id="status" role="status"></div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const api = window.wifiPrinters;
+    let added = [], found = [], scanning = false, stopped = false, openFor = null, scanError = "";
+
+    function el(tag, props, ...kids) {
+      const n = Object.assign(document.createElement(tag), props || {});
+      kids.forEach((k) => k && n.append(k));
+      return n;
+    }
+    function setStatus(msg, kind) { $("status").textContent = msg; $("status").className = kind || ""; }
+    const isAdded = (address) => added.some((p) => p.id === address);
+
+    function select(name, label, options, value, hint) {
+      const s = el("select", { name });
+      options.forEach(([v, t]) => s.append(el("option", { value: v, textContent: t })));
+      s.value = value;
+      return el("label", {}, label, s, hint && el("p", { className: "hint", textContent: hint }));
+    }
+
+    function addForm(p) {
+      const name = el("input", { name: "name", value: p.name, maxLength: 120, required: true });
+      const f = el("form", {},
+        el("label", {}, "Display name", name),
+        select("paper", "Paper width", [["58mm", "58 mm"], ["80mm", "80 mm"], ["100mm", "100 mm (labels)"]], p.type === "star" ? "80mm" : "58mm"),
+        select("type", "Printer type", [["escpos", "ESC/POS (most printers)"], ["star", "Star TSP100 / TSP143"]], p.type,
+          "Pick Star for a Star Micronics TSP100 or TSP143."),
+        select("mode", "Print mode", [["raster", "Raster (all bill layouts)"], ["escpos", "ESC/POS (standard bill only)"]], "raster",
+          "Raster prints the bill exactly as your dashboard layout shows it: Arabic, logo and QR codes included. ESC/POS prints the standard text bill."),
+        el("div", { className: "btns" },
+          el("button", { type: "button", textContent: "Cancel", onclick: () => { openFor = null; render(); } }),
+          el("button", { type: "submit", className: "primary", textContent: "Add" })));
+      f.onsubmit = async (e) => {
+        e.preventDefault();
+        const d = Object.fromEntries(new FormData(f));
+        const res = await api.add({ ...d, address: p.address });
+        if (!res.ok) return setStatus(res.error, "err");
+        added = res.printers; openFor = null; render();
+        setStatus(d.name.trim() + " added successfully!", "ok");
+      };
+      return f;
+    }
+
+    function render() {
+      const box = $("found");
+      box.textContent = "";
+      $("scanBtn").textContent = scanning ? "Stop" : "Search again";
+      found.forEach((p) => {
+        box.append(el("div", { className: "row" },
+          el("div", { className: "m" }, el("div", { className: "n", textContent: p.name }), el("div", { className: "d", textContent: p.address })),
+          isAdded(p.address) ? el("span", { className: "tag", textContent: "Added" })
+            : openFor === p.address ? null
+            : el("button", { className: "primary", textContent: "Add", onclick: () => { openFor = p.address; setStatus(""); render(); } })));
+        if (openFor === p.address && !isAdded(p.address)) box.append(addForm(p));
+      });
+      if (scanning) box.append(el("div", { className: "empty" }, el("div", { className: "spin" }), "Searching for network printers…"));
+      else if (!found.length) box.append(el("div", { className: "empty", textContent: scanError || (stopped ? "Search stopped."
+        : "No printers found on the network. Make sure the printer is on and connected to the same Wi-Fi or network as this computer.") }));
+
+      $("addedWrap").hidden = !added.length;
+      const list = $("added");
+      list.textContent = "";
+      added.forEach((p) => list.append(el("div", { className: "row" },
+        el("div", { className: "m" },
+          el("div", { className: "n", textContent: p.name }),
+          el("div", { className: "d", textContent: [p.address, p.paper.replace("mm", " mm"), p.type === "star" ? "Star TSP100" : "ESC/POS", p.mode === "escpos" ? "ESC/POS mode" : "Raster"].join(" · ") })),
+        el("button", { textContent: "Remove", onclick: async () => {
+          const res = await api.remove(p.id);
+          if (res.canceled) return;
+          if (!res.ok) return setStatus(res.error, "err");
+          added = res.printers; render(); setStatus(p.name + " removed", "ok");
+        } }))));
+    }
+
+    async function scan() {
+      scanning = true; stopped = false; scanError = ""; found = []; openFor = null; setStatus(""); render();
+      const res = await api.scan();
+      scanning = false;
+      scanError = res.error || "";
+      // Not over a form being filled in: only the end of the list changes.
+      if (openFor) { $("scanBtn").textContent = "Search again"; const e = document.querySelector("#found > .empty"); if (e) e.remove(); }
+      else render();
+    }
+    api.onFound((p) => {
+      if (found.some((f) => f.address === p.address)) return;
+      found.push(p);
+      // Keep what is being typed: a new row goes in when the form closes.
+      if (!openFor) render();
+    });
+    $("scanBtn").onclick = () => { if (scanning) { stopped = true; api.stop(); } else scan(); };
+    $("dashBtn").onclick = () => api.openDashboard();
+    api.list().then((l) => { added = l; scan(); });
+  </script>
+</body>
+</html>
